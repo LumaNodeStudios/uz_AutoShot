@@ -1,7 +1,3 @@
--- Server-only image storage and CDN credentials.
--- Keep this file in `server_scripts` only (never `shared_scripts` or `files`)
--- so API keys, tokens, and S3 secrets are never replicated to clients.
-
 SvSettings = {
     ImageStorage = {
         -- Options:
