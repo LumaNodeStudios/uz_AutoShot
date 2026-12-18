@@ -1020,6 +1020,152 @@ async function processAndUploadImage(inputData, rawKey, opts = {}, src = 0) {
 // NETWORK EVENTS
 // ════════════════════════════════════════════════════════
 
+const MAX_CONCURRENT_UPLOADS = 3;
+const MAX_CHUNKS_PER_UPLOAD = 8192;
+let activeUploadJobs = 0;
+const uploadJobQueue = [];
+const chunkedUploads = new Map();
+
+function enqueueUploadJob(fn) {
+    return new Promise((resolve, reject) => {
+        uploadJobQueue.push({ fn, resolve, reject });
+        drainUploadQueue();
+    });
+}
+
+function drainUploadQueue() {
+    while (activeUploadJobs < MAX_CONCURRENT_UPLOADS && uploadJobQueue.length > 0) {
+        const job = uploadJobQueue.shift();
+        activeUploadJobs++;
+        Promise.resolve()
+            .then(job.fn)
+            .then(job.resolve, job.reject)
+            .finally(() => {
+                activeUploadJobs--;
+                drainUploadQueue();
+            });
+    }
+}
+
+setInterval(() => {
+    const cutoff = Date.now() - 120000;
+    for (const [k, entry] of chunkedUploads.entries()) {
+        if (entry.updatedAt < cutoff) {
+            chunkedUploads.delete(k);
+        }
+    }
+}, 30000);
+
+on('playerDropped', () => {
+    const prefix = `${source}:`;
+    for (const k of chunkedUploads.keys()) {
+        if (k.startsWith(prefix)) {
+            chunkedUploads.delete(k);
+        }
+    }
+});
+
+onNet('uz_autoshot:server:uploadStart', (meta) => {
+    const src = source;
+    if (!checkPermission(src) || !meta || typeof meta !== 'object') return;
+
+    const uploadId = meta.id;
+    const totalChunks = parseInt(meta.totalChunks, 10) || 0;
+    if (uploadId === undefined || totalChunks <= 0 || totalChunks > MAX_CHUNKS_PER_UPLOAD) {
+        if (uploadId !== undefined) {
+            emitNet('uz_autoshot:client:captureProcessed', src, uploadId);
+        }
+        return;
+    }
+
+    const key = `${src}:${uploadId}`;
+    chunkedUploads.set(key, {
+        src,
+        meta,
+        totalChunks,
+        chunks: new Array(totalChunks),
+        receivedCount: 0,
+        updatedAt: Date.now(),
+    });
+});
+
+onNet('uz_autoshot:server:uploadChunk', (uploadId, chunkIndex, chunkData, ackAfter) => {
+    const src = source;
+    if (uploadId === undefined || typeof chunkData !== 'string') return;
+
+    const key = `${src}:${uploadId}`;
+    const entry = chunkedUploads.get(key);
+    if (!entry) {
+        if (ackAfter) {
+            emitNet('uz_autoshot:client:uploadBatchAck', src, uploadId, parseInt(chunkIndex, 10) || 0, false);
+        }
+        return;
+    }
+
+    const numIdx = parseInt(chunkIndex, 10) || 0;
+    const idx = numIdx - 1;
+    if (idx < 0 || idx >= entry.totalChunks) {
+        if (ackAfter) {
+            emitNet('uz_autoshot:client:uploadBatchAck', src, uploadId, numIdx, false);
+        }
+        return;
+    }
+
+    if (entry.chunks[idx] === undefined) {
+        entry.receivedCount++;
+    }
+    entry.chunks[idx] = chunkData;
+    entry.updatedAt = Date.now();
+
+    if (ackAfter) {
+        emitNet('uz_autoshot:client:uploadBatchAck', src, uploadId, numIdx, true);
+    }
+});
+
+onNet('uz_autoshot:server:uploadAbort', (uploadId) => {
+    const src = source;
+    if (uploadId === undefined) return;
+    chunkedUploads.delete(`${src}:${uploadId}`);
+});
+
+onNet('uz_autoshot:server:uploadFinish', async (uploadId) => {
+    const src = source;
+    const key = `${src}:${uploadId}`;
+    const entry = chunkedUploads.get(key);
+    chunkedUploads.delete(key);
+
+    try {
+        if (!checkPermission(src)) {
+            console.log('^1[uz_AutoShot]^0 Refused capture: player ' + src + ' lacks permission');
+            return;
+        }
+        if (!entry || entry.receivedCount !== entry.totalChunks) {
+            console.log('^1[uz_AutoShot]^0 Incomplete chunked upload #' + String(uploadId) + ' (' + (entry ? entry.receivedCount + '/' + entry.totalChunks : 'missing') + ')');
+            return;
+        }
+
+        const imageData = entry.chunks.join('');
+        entry.chunks.length = 0;
+
+        await enqueueUploadJob(() =>
+            processAndUploadImage(imageData, entry.meta.filename, {
+                format:      entry.meta.outputFormat || entry.meta.format,
+                quality:     entry.meta.quality,
+                transparent: entry.meta.transparent,
+                chromaKey:   entry.meta.chromaKey,
+                width:       entry.meta.width,
+                height:      entry.meta.height,
+            }, src)
+        );
+    } catch (err) {
+        console.log('^1[uz_AutoShot]^0 Process error: ' + (err && err.message ? err.message : err));
+    } finally {
+        if (uploadId !== undefined) {
+            emitNet('uz_autoshot:client:captureProcessed', src, uploadId);
+        }
+    }
+});
+
 onNet('uz_autoshot:server:processCapture', async (payload) => {
     const src = source;
     const uploadId = payload && typeof payload === 'object' ? payload.id : undefined;
@@ -1031,14 +1177,16 @@ onNet('uz_autoshot:server:processCapture', async (payload) => {
         }
         if (!payload || typeof payload !== 'object') return;
 
-        await processAndUploadImage(payload.imageData, payload.filename, {
-            format:      payload.outputFormat || payload.format,
-            quality:     payload.quality,
-            transparent: payload.transparent,
-            chromaKey:   payload.chromaKey,
-            width:       payload.width,
-            height:      payload.height,
-        }, src);
+        await enqueueUploadJob(() =>
+            processAndUploadImage(payload.imageData, payload.filename, {
+                format:      payload.outputFormat || payload.format,
+                quality:     payload.quality,
+                transparent: payload.transparent,
+                chromaKey:   payload.chromaKey,
+                width:       payload.width,
+                height:      payload.height,
+            }, src)
+        );
     } catch (err) {
         console.log('^1[uz_AutoShot]^0 Process error: ' + (err && err.message ? err.message : err));
     } finally {

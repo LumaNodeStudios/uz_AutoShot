@@ -25,10 +25,8 @@ Customize.CaptureAllTextures = true        -- true = all textures, false = textu
 Customize.BatchSize         = 10
 Customize.BatchPauseWait    = 2000          -- ms
 Customize.GCInterval        = 20
-Customize.LatentRate        = 8000000       -- bytes/sec per upload (latent event throttle). The upload is the
-                                            -- full-screen frame, not the resized output. On a remote server,
-                                            -- keep it at or below the client's real upload speed; going higher
-                                            -- just floods the connection and spikes ping.
+Customize.LatentRate        = 500000        -- bytes/sec fallback rate if screencapture HTTP capture is unavailable
+                                            -- (kept conservative to avoid FiveM latent event pack overflow).
 Customize.MaxPendingUploads = 2             -- uploads allowed in flight before the capture loop waits for the
                                             -- server to confirm one. Stops slow connections from piling up
                                             -- frames until the client times out.

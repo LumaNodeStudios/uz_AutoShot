@@ -26,7 +26,7 @@ SvSettings = {
 
         -- Qbox CDN Configuration (https://docs.qbox.re/dashboard/cdn)
         Qbox = {
-            ApiKey = '20261108_dIYgQyAautybZOzgzjSc6a0' -- API key generated from your Qbox CDN dashboard
+            ApiKey = '' -- API key generated from your Qbox CDN dashboard
         },
 
         -- Fivemanage Configuration

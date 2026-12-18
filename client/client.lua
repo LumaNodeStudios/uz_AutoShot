@@ -668,11 +668,20 @@ local pendingUploads     = {}
 local pendingCount       = 0
 local nextUploadId       = 0
 local UPLOAD_ACK_TIMEOUT = 90000
+local UPLOAD_CHUNK_SIZE  = 8192
+local UPLOAD_BATCH_SIZE  = 2
+local chunkBatchAck      = nil
+
+RegisterNetEvent('uz_autoshot:client:uploadBatchAck', function(uploadId, chunkIndex, ok)
+    if chunkBatchAck and chunkBatchAck.id == uploadId and chunkBatchAck.idx == chunkIndex then
+        chunkBatchAck.state = (ok ~= false) and 'ok' or 'failed'
+    end
+end)
 
 RegisterNetEvent('uz_autoshot:client:captureProcessed', function(uploadId)
     if pendingUploads[uploadId] then
         pendingUploads[uploadId] = nil
-        pendingCount = pendingCount - 1
+        pendingCount = math.max(0, pendingCount - 1)
     end
 end)
 
@@ -682,7 +691,7 @@ local function WaitForPendingUploads(limit)
         for id, sentAt in pairs(pendingUploads) do
             if now - sentAt > UPLOAD_ACK_TIMEOUT then
                 pendingUploads[id] = nil
-                pendingCount = pendingCount - 1
+                pendingCount = math.max(0, pendingCount - 1)
                 print(('^3[uz_AutoShot]^0 Upload #%d not confirmed by server after %ds, moving on'):format(id, UPLOAD_ACK_TIMEOUT // 1000))
             end
         end
@@ -736,6 +745,14 @@ local function ShouldSkipKey(key)
     return imageMappingState.mappings and imageMappingState.mappings[key] ~= nil
 end
 
+local function GetCaptureMaxDimensions(wantWidth, wantHeight)
+    local sw, sh = GetActiveScreenResolution()
+    local aspect = (sw and sh and sh > 0) and (sw / sh) or (16 / 9)
+    local targetH = wantHeight > 0 and math.max(wantHeight, 540) or 720
+    local targetW = math.max(wantWidth > 0 and wantWidth or 960, math.ceil(targetH * aspect))
+    return targetW, targetH
+end
+
 local function CaptureAndUpload(filename)
     WaitForPendingUploads((Customize.MaxPendingUploads or 2) - 1)
     if isCancelled then return false end
@@ -754,10 +771,15 @@ local function CaptureAndUpload(filename)
     -- Capture lossless PNG whenever the server needs to decode RGBA (chroma key, resize, or WebP encoding)
     local needPngCapture = wantTransp or (wantWidth > 0 and wantHeight > 0) or outFormat == 'webp' or outFormat == 'png'
     local captureEncoding = needPngCapture and 'png' or 'jpg'
+    local maxW, maxH = GetCaptureMaxDimensions(wantWidth, wantHeight)
 
     local opts = { encoding = captureEncoding }
     if captureEncoding ~= 'png' then
         opts.quality = quality
+    end
+    if GetResourceState('screencapture') == 'started' then
+        opts.maxWidth = maxW
+        opts.maxHeight = maxH
     end
 
     local done, base64 = false, nil
@@ -766,11 +788,12 @@ local function CaptureAndUpload(filename)
         done = true
     end)
 
-    local timeout = GetGameTimer() + 10000
-    while not done and GetGameTimer() < timeout do Wait(50) end
+    local timeout = GetGameTimer() + 15000
+    while not done and not isCancelled and GetGameTimer() < timeout do Wait(25) end
 
+    if isCancelled then return false end
     if not done then
-        print('^3[uz_AutoShot]^0 Capture skipped (' .. filename .. '): screenshot resource did not respond within 10s')
+        print('^3[uz_AutoShot]^0 Capture skipped (' .. filename .. '): screenshot resource did not respond within 15s')
         return false
     end
     if not base64 or base64 == '' then
@@ -778,13 +801,20 @@ local function CaptureAndUpload(filename)
         return false
     end
 
+    -- Upload in small reliable chunks on this single Lua thread instead of TriggerLatentServerEvent
+    -- (avoids FiveM latent event pack overflow and multi-thread SendNetPacket errors).
+    local totalLen = #base64
+    local totalChunks = math.ceil(totalLen / UPLOAD_CHUNK_SIZE)
+
     nextUploadId = nextUploadId + 1
-    pendingUploads[nextUploadId] = GetGameTimer()
+    local uploadId = nextUploadId
+    pendingUploads[uploadId] = GetGameTimer()
     pendingCount = pendingCount + 1
 
-    TriggerLatentServerEvent('uz_autoshot:server:processCapture', Customize.LatentRate or 8000000, {
-        id           = nextUploadId,
+    TriggerServerEvent('uz_autoshot:server:uploadStart', {
+        id           = uploadId,
         filename     = filename,
+        totalChunks  = totalChunks,
         format       = captureEncoding,
         outputFormat = outFormat,
         quality      = quality,
@@ -792,8 +822,52 @@ local function CaptureAndUpload(filename)
         chromaKey    = chromaKey,
         width        = wantWidth,
         height       = wantHeight,
-        imageData    = base64,
     })
+
+    for chunkIdx = 1, totalChunks do
+        if isCancelled then
+            chunkBatchAck = nil
+            TriggerServerEvent('uz_autoshot:server:uploadAbort', uploadId)
+            pendingUploads[uploadId] = nil
+            pendingCount = math.max(0, pendingCount - 1)
+            return false
+        end
+
+        local startPos = ((chunkIdx - 1) * UPLOAD_CHUNK_SIZE) + 1
+        local endPos = math.min(chunkIdx * UPLOAD_CHUNK_SIZE, totalLen)
+        local chunk = base64:sub(startPos, endPos)
+        local isBatchEnd = (chunkIdx % UPLOAD_BATCH_SIZE == 0) or (chunkIdx == totalChunks)
+
+        if isBatchEnd then
+            chunkBatchAck = { id = uploadId, idx = chunkIdx, state = false }
+        end
+
+        TriggerServerEvent('uz_autoshot:server:uploadChunk', uploadId, chunkIdx, chunk, isBatchEnd)
+
+        if isBatchEnd then
+            local ackTimeout = GetGameTimer() + 15000
+            while chunkBatchAck and chunkBatchAck.id == uploadId and chunkBatchAck.idx == chunkIdx and chunkBatchAck.state == false and not isCancelled and GetGameTimer() < ackTimeout do
+                Wait(0)
+            end
+
+            local ackState = (chunkBatchAck and chunkBatchAck.id == uploadId and chunkBatchAck.idx == chunkIdx) and chunkBatchAck.state or 'failed'
+            chunkBatchAck = nil
+
+            if isCancelled or ackState ~= 'ok' then
+                TriggerServerEvent('uz_autoshot:server:uploadAbort', uploadId)
+                pendingUploads[uploadId] = nil
+                pendingCount = math.max(0, pendingCount - 1)
+                if not isCancelled then
+                    print('^3[uz_AutoShot]^0 Capture skipped (' .. filename .. '): chunk upload failed or timed out')
+                end
+                return false
+            end
+        else
+            Wait(0)
+        end
+    end
+
+    TriggerServerEvent('uz_autoshot:server:uploadFinish', uploadId)
     return true
 end
 
@@ -1723,6 +1797,9 @@ local function CleanupCapture()
     captureMode       = 'clothing'
     activeCaptureOpts = nil
     captureProgress   = nil
+    pendingUploads    = {}
+    chunkBatchAck     = nil
+    pendingCount      = 0
     local ped = PlayerPedId()
     if not IsEntityVisible(ped) then SetEntityVisible(ped, true, false) end
     RestoreFullAppearance()
